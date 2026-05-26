@@ -1,15 +1,15 @@
-"""Slash commands mapper.
+"""Slash commands mapper — the naming-parity hotspot.
 
-This is the naming-parity hotspot. Per the install plan §6.2:
+Decision tree per ``commands/<name>.md``:
 
 - if the body references ``$ARGUMENTS`` or ``$N`` → install as a SKILL with
   ``disable-model-invocation: true`` and a deterministic positional-arg
   prologue prepended to the body. The skill name = original command name,
   so the user types ``/<name> ...`` exactly as in Claude.
-- else if it references ``allowed-tools`` restriction → install as a command
-  AND install a ``beforeSubmitPrompt`` hook injecting the restriction
-  (subject to ``--allow-hooks``). If hooks disallowed, install plain command
-  and log a warning.
+- else if it declares an ``allowed-tools`` restriction → install as a flat
+  command AND (if ``--allow-hooks`` is set) install a ``beforeSubmitPrompt``
+  hook re-applying the restriction. Without ``--allow-hooks``, install the
+  plain command and warn.
 - else → install as a flat ``commands/<name>.md`` with frontmatter trimmed
   to ``name`` + ``description``.
 """

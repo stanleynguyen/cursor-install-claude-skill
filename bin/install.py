@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Cursor `/install` — install Claude / Cursor plugins into Cursor.
 
-Implements the plan at ``install_plan.md`` v2. Stdlib-only Python 3.9+.
+Stdlib-only Python 3.9+.
 
 Modes:
 
@@ -38,7 +38,7 @@ PACKAGE_ROOT = SCRIPT_DIR.parent
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
-from lib import conflicts, detect, frontmatter, lock, manifest, reporter, reserved, source, state  # noqa: E402
+from lib import conflicts, detect, frontmatter, jsonl_log, lock, manifest, reporter, reserved, source, state  # noqa: E402
 from lib.mappers import _io as mio  # noqa: E402
 from lib.mappers import agent as m_agent  # noqa: E402
 from lib.mappers import command as m_cmd  # noqa: E402
@@ -54,6 +54,7 @@ USER_CURSOR = Path.home() / ".cursor"
 INSTALLER_HOME = USER_CURSOR / "plugins" / "local" / "_installer"
 STATE_PATH = INSTALLER_HOME / "state" / "installed.json"
 LOCK_PATH = INSTALLER_HOME / "state" / ".lock"
+LOG_DIR = INSTALLER_HOME / "logs"
 
 
 # --------------------------- CLI ---------------------------
@@ -159,6 +160,8 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         st.remove(name)
         st.save()
 
+    jsonl_log.log("uninstall", LOG_DIR, plugin=name,
+                  removed_mcp=removed, kept_mcp=kept)
     print(f"Removed plugin '{name}' from {install_path}")
     if removed:
         print(f"  unmerged MCP entries: {', '.join(removed)}")
@@ -247,87 +250,201 @@ def cmd_install(args: argparse.Namespace) -> int:
         return 1
 
     token = args.token or os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    try:
-        resolved = source.resolve(args.source, token=token)
-    except (ValueError, RuntimeError) as e:
-        sys.stderr.write(f"{e}\n")
-        return 1
-
     rename_map = conflicts.parse_renames(args.rename)
     scope_root = _scope_dir(args.project)
     plugins_root = _plugins_dir(scope_root)
     mcp_target = _mcp_path(scope_root)
 
+    jsonl_log.log("install_start", LOG_DIR, source=args.source,
+                  scope=("project" if args.project else "user"),
+                  dry_run=args.dry_run)
+
+    # Acquire the global lock once for the whole install pass (including any
+    # transitively-resolved dependencies).
+    with lock.exclusive(LOCK_PATH, timeout=10.0, steal_stale=args.force):
+        st = state.State(STATE_PATH)
+        results, actions_accum, exit_code = _install_recursive(
+            source_spec=args.source, args=args, st=st, scope_root=scope_root,
+            plugins_root=plugins_root, mcp_target=mcp_target,
+            rename_map=rename_map, token=token, visited=set(), depth=0,
+        )
+        if not args.dry_run:
+            st.save()
+
+    # Emit results
+    for r in results:
+        reporter.emit(r, as_json=args.json, stream=sys.stdout)
+        if not args.json:
+            print()
+    if actions_accum:
+        payload = {"requires_followup": actions_accum}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print("\nFollow-up required:")
+            for a in actions_accum:
+                kind = a.get("kind", "?")
+                if kind == "ide_marketplace_dep":
+                    print(f"  - dependency '{a['name']}' (for {a['for_plugin']}): "
+                          f"install via the Cursor marketplace panel.")
+                elif kind == "dependency_cycle":
+                    print(f"  - dependency cycle: {a['spec']} (skipped)")
+                elif kind == "userConfig":
+                    print(f"  - userConfig required: see INSTALL_NOTES.md")
+                else:
+                    print(f"  - {kind}: see INSTALL_NOTES.md")
+        exit_code = max(exit_code, 3)
+
+    jsonl_log.log("install_done", LOG_DIR, source=args.source,
+                  exit_code=exit_code, results=len(results))
+    return exit_code
+
+
+def _install_recursive(
+    *,
+    source_spec: str,
+    args: argparse.Namespace,
+    st: state.State,
+    scope_root: Path,
+    plugins_root: Path,
+    mcp_target: Path,
+    rename_map: Dict[str, str],
+    token: Optional[str],
+    visited: set,
+    depth: int,
+) -> Tuple[List[reporter.Result], List[Dict[str, Any]], int]:
+    """Recursively install ``source_spec`` and any of its source-spec deps."""
+    if source_spec in visited:
+        return [], [{"kind": "dependency_cycle", "spec": source_spec}], 0
+    if depth > 8:
+        return [], [{"kind": "dependency_depth_exceeded", "spec": source_spec}], 3
+    visited.add(source_spec)
+
+    try:
+        resolved = source.resolve(source_spec, token=token)
+    except (ValueError, RuntimeError) as e:
+        sys.stderr.write(f"{e}\n")
+        jsonl_log.log("source_resolve_failed", LOG_DIR,
+                      source=source_spec, error=str(e))
+        return [], [], 1
+
     try:
         kind = detect.classify(resolved.path)
         plugins_to_install = _select_plugins(resolved.path, kind, args)
         if plugins_to_install is None:
-            return 2  # marketplace, user must pick
+            return [], [], 2
 
-        # Acquire the global lock for the whole install pass.
-        with lock.exclusive(LOCK_PATH, timeout=10.0, steal_stale=args.force):
-            st = state.State(STATE_PATH)
-            results: List[reporter.Result] = []
-            actions_accum: List[Dict[str, Any]] = []
-            exit_code = 0
+        results: List[reporter.Result] = []
+        actions: List[Dict[str, Any]] = []
+        exit_code = 0
 
-            for sub_name, sub_root in plugins_to_install:
-                sub_kind = detect.classify(sub_root)
-                if sub_kind == detect.Kind.HYBRID:
-                    pass  # prefer Cursor side — install_one will pick it
-                try:
-                    r, actions = _install_one(
-                        st=st,
-                        sub_name=sub_name,
-                        sub_root=sub_root,
-                        sub_kind=sub_kind,
-                        scope_root=scope_root,
-                        plugins_root=plugins_root,
-                        mcp_target=mcp_target,
-                        args=args,
-                        rename_map=rename_map,
-                        token=token,
-                        source_spec=args.source,
-                        source_ref=resolved.ref,
-                    )
-                except conflicts.CollisionError as ce:
-                    sys.stderr.write(str(ce) + "\n")
-                    exit_code = max(exit_code, 2)
-                    continue
-                except Exception as e:
-                    sys.stderr.write(
-                        f"failed to install {sub_name}: {e}\n"
-                        f"{traceback.format_exc()}\n"
-                    )
-                    exit_code = max(exit_code, 4)
-                    continue
-                results.append(r)
-                if r.warnings or r.skipped:
-                    exit_code = max(exit_code, 3)
-                actions_accum.extend(actions)
+        for sub_name, sub_root in plugins_to_install:
+            sub_kind = detect.classify(sub_root)
+            sub_manifest = manifest.load_source_manifest(sub_root)
 
-            if not args.dry_run:
-                st.save()
+            # Process dependencies BEFORE installing this plugin.
+            dep_actions, dep_results, dep_code = _process_deps(
+                sub_manifest=sub_manifest, parent_plugin=sub_name, args=args,
+                st=st, scope_root=scope_root, plugins_root=plugins_root,
+                mcp_target=mcp_target, token=token, visited=visited, depth=depth,
+            )
+            results.extend(dep_results)
+            actions.extend(dep_actions)
+            exit_code = max(exit_code, dep_code)
 
-        # Emit results
-        for r in results:
-            reporter.emit(r, as_json=args.json, stream=sys.stdout)
-            if not args.json:
-                print()
-        if actions_accum:
-            payload = {"requires_followup": actions_accum}
-            if args.json:
-                print(json.dumps(payload, indent=2))
-            else:
-                print("\nFollow-up required:")
-                for a in actions_accum:
-                    print(f"  - {a['kind']}: see INSTALL_NOTES.md")
-            exit_code = max(exit_code, 3)
-        return exit_code
+            try:
+                r, sub_actions = _install_one(
+                    st=st, sub_name=sub_name, sub_root=sub_root, sub_kind=sub_kind,
+                    scope_root=scope_root, plugins_root=plugins_root,
+                    mcp_target=mcp_target, args=args, rename_map=rename_map,
+                    token=token, source_spec=source_spec, source_ref=resolved.ref,
+                )
+            except conflicts.CollisionError as ce:
+                sys.stderr.write(str(ce) + "\n")
+                jsonl_log.log("collision", LOG_DIR, plugin=sub_name,
+                              source=source_spec,
+                              collisions=[c.__dict__ for c in ce.collisions])
+                exit_code = max(exit_code, 2)
+                continue
+            except Exception as e:
+                sys.stderr.write(
+                    f"failed to install {sub_name}: {e}\n{traceback.format_exc()}\n"
+                )
+                jsonl_log.log("install_error", LOG_DIR, plugin=sub_name,
+                              source=source_spec, error=str(e),
+                              traceback=traceback.format_exc())
+                exit_code = max(exit_code, 4)
+                continue
+            results.append(r)
+            actions.extend(sub_actions)
+            if r.warnings or r.skipped:
+                exit_code = max(exit_code, 3)
+
+        return results, actions, exit_code
 
     finally:
         if resolved.cleanup:
             shutil.rmtree(resolved.cleanup, ignore_errors=True)
+
+
+def _process_deps(
+    *,
+    sub_manifest: Dict[str, Any],
+    parent_plugin: str,
+    args: argparse.Namespace,
+    st: state.State,
+    scope_root: Path,
+    plugins_root: Path,
+    mcp_target: Path,
+    token: Optional[str],
+    visited: set,
+    depth: int,
+) -> Tuple[List[Dict[str, Any]], List[reporter.Result], int]:
+    """Recurse on source-spec deps; surface bare-name deps as actions."""
+    raw = sub_manifest.get("dependencies") or []
+    if isinstance(raw, dict):
+        deps = list(raw.keys())
+    elif isinstance(raw, str):
+        deps = [raw]
+    elif isinstance(raw, list):
+        deps = [str(d) for d in raw]
+    else:
+        deps = []
+
+    actions: List[Dict[str, Any]] = []
+    results: List[reporter.Result] = []
+    exit_code = 0
+    for dep in deps:
+        if _looks_like_source(dep):
+            dep_args = argparse.Namespace(**vars(args))
+            # Don't apply parent's --plugin/--all to the dependency.
+            dep_args.plugin = []
+            dep_args.all = False
+            dep_args.source = dep
+            dep_results, dep_actions, dep_code = _install_recursive(
+                source_spec=dep, args=dep_args, st=st, scope_root=scope_root,
+                plugins_root=plugins_root, mcp_target=mcp_target,
+                rename_map={}, token=token, visited=visited, depth=depth + 1,
+            )
+            results.extend(dep_results)
+            actions.extend(dep_actions)
+            exit_code = max(exit_code, dep_code)
+        else:
+            actions.append({
+                "kind": "ide_marketplace_dep",
+                "name": dep,
+                "for_plugin": parent_plugin,
+            })
+    return actions, results, exit_code
+
+
+def _looks_like_source(spec: str) -> bool:
+    """Heuristic: is ``spec`` a source identifier or a bare marketplace name?"""
+    if not spec:
+        return False
+    if spec.startswith(("http://", "https://", "git@", "ssh://", ".", "/", "~")):
+        return True
+    return "/" in spec
 
 
 def _select_plugins(root: Path, kind: detect.Kind, args: argparse.Namespace) -> Optional[List[Tuple[str, Path]]]:
@@ -684,7 +801,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     except SystemExit:
         raise
     except Exception:
-        sys.stderr.write("internal error:\n" + traceback.format_exc())
+        tb = traceback.format_exc()
+        sys.stderr.write("internal error:\n" + tb)
+        jsonl_log.log("internal_error", LOG_DIR, traceback=tb)
         return 4
 
 

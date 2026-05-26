@@ -1,8 +1,8 @@
 """Handle Claude features Cursor has no analog for.
 
 Each unsupported feature appends a structured entry to ``INSTALL_NOTES.md``
-and (for ``userConfig``) signals the caller to exit non-zero with a manual
-follow-up payload. See plan §6.7.
+and (for ``userConfig``) returns a structured action so the caller can
+follow up interactively.
 """
 
 from __future__ import annotations
@@ -60,9 +60,8 @@ def handle(ctx: _io.Context) -> List[Dict[str, Any]]:
         actions.append({"kind": "userConfig", "value": user_config})
         ctx.add_note(_user_config_notes(user_config))
 
-    deps = manifest.get("dependencies")
-    if deps:
-        actions.append({"kind": "dependencies", "value": deps})
+    # `dependencies` is handled by the orchestrator (recursive install for
+    # source-spec deps; ``ide_marketplace_dep`` action for bare names).
 
     return actions
 

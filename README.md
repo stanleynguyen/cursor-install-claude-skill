@@ -114,6 +114,15 @@ Reload your Cursor window. From now on `/install <source>` is available.
 The installer itself sits at `~/.cursor/plugins/local/_installer/` and
 appears in `--list`. Update it with `/install --update _installer`.
 
+## Multi-machine sync
+
+`installed.json` is machine-local. If you sync `~/.cursor/` across machines
+(dotfiles, Dropbox, etc.), either:
+
+- exclude `~/.cursor/plugins/local/_installer/state/` from the sync, or
+- run `/install --update <name>` for each plugin after syncing to reconcile
+  state with the on-disk files.
+
 ## Tests
 
 ```bash

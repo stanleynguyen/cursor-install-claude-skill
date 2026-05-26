@@ -100,7 +100,8 @@ def install(
     for name, config in src_entries.items():
         final = name
         if name in target["mcpServers"]:
-            # Auto-suffix with plugin slug (per plan §9 last paragraph).
+            # MCP names are tool-namespaced, so suffixing keeps cross-plugin
+            # collisions silent rather than failing the install.
             suffix = ctx.plugin_name
             final = f"{name}-{suffix}"
             ctx.warn("mcp_renamed",

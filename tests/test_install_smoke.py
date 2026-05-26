@@ -176,6 +176,61 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(meta["name"], "shout")
         self.assertIs(meta["disable-model-invocation"], True)
 
+    def test_bare_name_dep_surfaces_as_action(self):
+        p = run(self.home, str(FIXTURES / "plugin-with-bare-dep"), "--json")
+        # The plugin installs fine; the bare-name dep becomes a follow-up.
+        self.assertIn(p.returncode, (0, 3))
+        # The --json output emits the result THEN the follow-up payload as a
+        # separate JSON object; parse them line-by-line.
+        followup_seen = False
+        for chunk in p.stdout.split("\n}\n"):
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            if not chunk.endswith("}"):
+                chunk = chunk + "\n}"
+            try:
+                obj = json.loads(chunk)
+            except json.JSONDecodeError:
+                continue
+            if "requires_followup" in obj:
+                followup_seen = True
+                kinds = [a.get("kind") for a in obj["requires_followup"]]
+                self.assertIn("ide_marketplace_dep", kinds)
+        self.assertTrue(followup_seen, f"no follow-up emitted; stdout={p.stdout}")
+
+    def test_source_spec_dep_recurses(self):
+        # Build a parent plugin whose `dependencies` points at a local path
+        # to a second plugin. Both should end up installed.
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="dep-test-") as workdir:
+            workdir = Path(workdir)
+            dep_dir = workdir / "dep-plugin"
+            (dep_dir / ".claude-plugin").mkdir(parents=True)
+            (dep_dir / ".claude-plugin" / "plugin.json").write_text(
+                '{"name": "dep-plugin", "version": "0.0.1"}\n'
+            )
+            (dep_dir / "skills" / "depk").mkdir(parents=True)
+            (dep_dir / "skills" / "depk" / "SKILL.md").write_text(
+                "---\nname: depk\ndescription: from a dep.\n---\nBody.\n"
+            )
+
+            parent = workdir / "parent-plugin"
+            (parent / ".claude-plugin").mkdir(parents=True)
+            (parent / ".claude-plugin" / "plugin.json").write_text(
+                '{"name": "parent-plugin", "version": "0.0.1", '
+                f'"dependencies": ["{dep_dir.as_posix()}"]}}\n'
+            )
+            (parent / "skills" / "pk").mkdir(parents=True)
+            (parent / "skills" / "pk" / "SKILL.md").write_text(
+                "---\nname: pk\ndescription: parent skill.\n---\nBody.\n"
+            )
+
+            p = run(self.home, str(parent))
+            self.assertIn(p.returncode, (0, 3), msg=p.stderr)
+            self.assertTrue((self.cursor / "plugins" / "local" / "parent-plugin").exists())
+            self.assertTrue((self.cursor / "plugins" / "local" / "dep-plugin").exists())
+
     def test_resolve_unknown(self):
         p = run(self.home, "--resolve", "definitely-not-installed")
         self.assertEqual(p.returncode, 1)

@@ -1,6 +1,6 @@
 """Subagents mapper.
 
-Maps Claude subagent frontmatter to the Cursor subset. The plan rules (§6.3):
+Maps Claude subagent frontmatter to the Cursor subset:
 
 - pass through: ``name``, ``description``, ``model``, ``background``
 - ``tools: [...]`` whitelist:

@@ -1,0 +1,5 @@
+{
+  "name": "plugin-with-bare-dep",
+  "version": "0.0.1",
+  "dependencies": ["some-cursor-marketplace-name"]
+}

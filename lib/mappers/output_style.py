@@ -1,7 +1,8 @@
 """Output styles → manually-invoked skills.
 
 Each ``outputStyles/<name>.md`` becomes ``skills/<name>/SKILL.md`` (no
-``-style`` suffix, per plan §6.6) with:
+``-style`` suffix — collisions with same-named skills go through the regular
+``--rename`` flow) with:
 
     name: <name>
     description: <orig description>. Apply the <name> output style.

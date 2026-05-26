@@ -1,0 +1,11 @@
+{
+  "name": "demo-claude",
+  "version": "0.1.0",
+  "description": "Fixture: a single Claude plugin with mixed components.",
+  "mcpServers": {
+    "figma": {
+      "command": "figma-mcp",
+      "args": ["--port", "8765"]
+    }
+  }
+}

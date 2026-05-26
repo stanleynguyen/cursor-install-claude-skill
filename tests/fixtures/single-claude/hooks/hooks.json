@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {"type": "command", "matcher": "Edit", "command": "echo pre-edit"}
+    ],
+    "UserPromptSubmit": [
+      {"type": "command", "command": "echo got prompt"}
+    ]
+  }
+}

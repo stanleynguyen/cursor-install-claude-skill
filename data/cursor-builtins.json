@@ -1,0 +1,12 @@
+{
+  "version": "2.6",
+  "source": "https://cursor.com/docs/cli/reference/slash-commands (verified 2026-05-26)",
+  "names": [
+    "debug",
+    "models",
+    "rules",
+    "multitask",
+    "summarize",
+    "help"
+  ]
+}

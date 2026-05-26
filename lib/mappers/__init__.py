@@ -1,0 +1,1 @@
+"""Translation mappers (Claude → Cursor)."""

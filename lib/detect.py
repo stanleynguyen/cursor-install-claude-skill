@@ -8,6 +8,7 @@ flagged so the installer can prefer the Cursor side and skip Claude artifacts.
 from __future__ import annotations
 
 import enum
+import sys
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -96,11 +97,19 @@ def list_marketplace_plugins(folder: Path) -> List[Tuple[str, Path]]:
         items = []
         for entry in data.get("plugins", []):
             if isinstance(entry, str):
-                name = entry
-                sub = entry
-            else:
-                name = entry.get("name") or entry.get("path")
-                sub = entry.get("path") or name
+                items.append((entry, folder / entry))
+                continue
+            name = entry.get("name")
+            source = entry.get("source")
+            if isinstance(source, dict):
+                sys.stderr.write(
+                    f"skipping plugin {name!r}: object-form 'source' "
+                    f"(remote git ref) not yet supported; install that repo directly\n"
+                )
+                continue
+            sub = source if isinstance(source, str) and source else (
+                entry.get("path") or name
+            )
             if not name or not sub:
                 continue
             items.append((name, folder / sub))
